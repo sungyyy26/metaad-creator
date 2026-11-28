@@ -8,3 +8,4 @@ webapp/access_requests.json
 webapp/feedback.json
 webapp/game_scores.json
 webapp/saju_profiles.json
+webapp/audit_log.json

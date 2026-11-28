@@ -80,3 +80,10 @@ def test_viewer_role_blocked(monkeypatch, client):
         s["user_email"] = "v@x.com"
     assert client.post("/apply_budget_changes", json={"items": []}).status_code == 403
     assert client.post("/budget_lookup", data={}).status_code != 403
+
+
+def test_unauthenticated_post_not_audited(monkeypatch, client):
+    monkeypatch.setattr(webapp, "LOGIN_ENABLED", True)
+    monkeypatch.setattr(webapp, "FAIL_CLOSED", False)
+    assert client.post("/delete/abc").status_code == 302
+    assert webapp._load_json_list(webapp.AUDIT_DB_PATH) == []

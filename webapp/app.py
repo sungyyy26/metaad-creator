@@ -826,7 +826,8 @@ def audit(action, detail=""):
 @app.after_request
 def _audit_writes(resp):
     ep = request.endpoint
-    if request.method == "POST" and ep and ep not in READ_ONLY_ENDPOINTS and ep != "static" and resp.status_code < 400 \
+    authed = (not LOGIN_ENABLED) or bool(session.get("user_email"))
+    if authed and request.method == "POST" and ep and ep not in READ_ONLY_ENDPOINTS and ep != "static" and resp.status_code < 400 \
             and not (resp.status_code == 302 and ep in ("login", "auth_callback")):
         audit(ep, request.path)
     return resp
