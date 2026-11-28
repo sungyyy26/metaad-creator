@@ -12,7 +12,16 @@ import requests
 # Reused across calls so repeated requests to the same shop reuse one
 # HTTPS connection instead of renegotiating TLS every time — see meta_lib's
 # _SESSION for the same reasoning.
-_SESSION = requests.Session()
+class _TimeoutSession(requests.Session):
+    """requests has no default timeout — one stalled upstream socket would hang
+    a gunicorn worker forever. Every call through this session gets one."""
+
+    def request(self, *args, **kwargs):
+        kwargs.setdefault("timeout", (10, 60))
+        return super().request(*args, **kwargs)
+
+
+_SESSION = _TimeoutSession()
 
 # Shopify drops each API version roughly a year after release, so a hardcoded
 # version here will eventually 404 with a bare "Not Found" body. Override with

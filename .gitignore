@@ -3,3 +3,8 @@ webapp/uploads.json
 __pycache__/
 *.pyc
 .env
+webapp/allowed_users.json
+webapp/access_requests.json
+webapp/feedback.json
+webapp/game_scores.json
+webapp/saju_profiles.json

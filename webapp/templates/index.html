@@ -1311,12 +1311,32 @@
   .owl-pet-call[hidden]{display:none;}
   @media (prefers-reduced-motion: reduce){ .owl-pet-body,.owl-pet-dot{animation:none;} }
   @media (max-width:600px){ .owl-pet{right:12px;bottom:12px;width:64px;height:64px;} .owl-pet-body{width:64px;height:64px;} .owl-pet-bubble{bottom:72px;} .owl-pet.below .owl-pet-bubble{top:72px;} }
+
+  /* ---- UX polish (ui-ux-pro-max): contrast, focus, touch targets, motion ---- */
+  :root{ --text-faint:#6b6b72; }
+  @media (prefers-color-scheme: dark){ :root:not([data-theme="light"]){ --text-faint:#98a3b0; } }
+  :root[data-theme="dark"]{ --text-faint:#98a3b0; }
+  .skip-link{position:absolute;left:12px;top:-60px;z-index:10000;background:var(--accent);color:var(--accent-contrast);padding:10px 16px;border-radius:var(--radius-sm);font-weight:700;text-decoration:none;transition:top .15s;}
+  .skip-link:focus{top:12px;}
+  :where(a,button,[role="button"],[tabindex]):focus-visible{outline:2px solid var(--accent);outline-offset:2px;}
+  button{touch-action:manipulation;}
+  button:disabled,button[aria-disabled="true"]{cursor:not-allowed;}
+  /* 터치 기기: 최소 44px 타겟, iOS 입력 확대 방지(16px) */
+  @media (pointer:coarse){
+    button,.tab-btn,.ads-section-btn,.header-icon-btn,.page-btn,.modal-close,.banner-close,select,input[type=text],input[type=number],input[type=email],input[type=url],input[type=search]{min-height:44px;}
+    .header-icon-btn,.modal-close,.banner-close,.page-btn{min-width:44px;}
+    input,textarea,select{font-size:16px;}
+  }
+  @media (prefers-reduced-motion:reduce){
+    *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;scroll-behavior:auto!important;transition-duration:.01ms!important;}
+  }
 </style>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Gowun+Batang:wght@400;700&display=swap">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/innks/NanumSquareRound@master/nanumsquareround.min.css">
 </head>
 <body>
+<a class="skip-link" href="#app">본문으로 건너뛰기</a>
 <div class="bg-orbs" aria-hidden="true"><span></span><span></span><span></span></div>
 <div class="header-bar">
   {% if user_email %}
@@ -1646,7 +1666,7 @@
   </div>
 </div>
 
-<div id="app">
+<div id="app" role="main" tabindex="-1">
   <div class="top-toggle" id="top-toggle">
     <button type="button" class="top-btn active" data-top="ads">광고 셋팅</button>
     <button type="button" class="top-btn" data-top="budget">예산 조정</button>
@@ -1680,7 +1700,7 @@
     </svg>
   </div>
   {% if message %}
-    <div class="banner {{ message.kind }}" id="flash-banner">
+    <div class="banner {{ message.kind }}" id="flash-banner" role="{{ 'alert' if message.kind == 'err' else 'status' }}">
       <button type="button" class="banner-close" id="flash-banner-close" aria-label="닫기">×</button>
       {{ message.text }}
       {% if message.details %}
@@ -5474,6 +5494,53 @@
       }, 2500);
     }
   })();
+</script>
+<script>
+/* 접근성 보강: 탭/모달 ARIA 의미 부여 + 포커스 복귀 (기존 동작은 건드리지 않음) */
+(function () {
+  try {
+    document.querySelectorAll(".modal-overlay").forEach(function (ov) {
+      var box = ov.querySelector(".modal-box") || ov.firstElementChild;
+      if (box && !box.getAttribute("role")) box.setAttribute("role", "dialog");
+      if (box) box.setAttribute("aria-modal", "true");
+      var h = box && box.querySelector("h1,h2,h3");
+      if (h && box && !box.hasAttribute("aria-labelledby") && !box.hasAttribute("aria-label")) {
+        if (!h.id) h.id = ov.id + "-title";
+        box.setAttribute("aria-labelledby", h.id);
+      }
+    });
+    var tabGroups = [[".ads-section-tabs", ".ads-section-btn"], [".ads-create-subtabs", ".tab-btn"]];
+    tabGroups.forEach(function (g) {
+      var wrap = document.querySelector(g[0]);
+      if (!wrap) return;
+      wrap.setAttribute("role", "tablist");
+      var btns = wrap.querySelectorAll(g[1]);
+      function sync() { btns.forEach(function (b) { b.setAttribute("aria-selected", b.classList.contains("active") ? "true" : "false"); b.tabIndex = b.classList.contains("active") ? 0 : -1; }); }
+      btns.forEach(function (b) {
+        b.setAttribute("role", "tab");
+        b.addEventListener("click", function () { setTimeout(sync, 0); });
+        b.addEventListener("keydown", function (e) {
+          var i = Array.prototype.indexOf.call(btns, b), n = null;
+          if (e.key === "ArrowRight") n = btns[(i + 1) % btns.length];
+          else if (e.key === "ArrowLeft") n = btns[(i - 1 + btns.length) % btns.length];
+          if (n) { e.preventDefault(); n.focus(); n.click(); }
+        });
+      });
+      sync();
+    });
+    // 모달을 열 때 포커스 기억 → 닫으면 원래 버튼으로 복귀
+    var lastTrigger = null;
+    document.addEventListener("click", function (e) { var t = e.target.closest("button,a"); if (t) lastTrigger = t; }, true);
+    new MutationObserver(function (muts) {
+      muts.forEach(function (m) {
+        var ov = m.target;
+        if (!ov.classList || !ov.classList.contains("modal-overlay")) return;
+        if (ov.hidden) { if (lastTrigger && document.contains(lastTrigger)) lastTrigger.focus(); }
+        else { var f = ov.querySelector("textarea,input,select,button"); if (f) setTimeout(function () { f.focus(); }, 30); }
+      });
+    }).observe(document.body, { subtree: true, attributes: true, attributeFilter: ["hidden"] });
+  } catch (e) {}
+})();
 </script>
 </body>
 </html>

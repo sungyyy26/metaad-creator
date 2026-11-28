@@ -14,7 +14,16 @@ import requests
 # host, so reusing one Session (which pools/keeps-alive the connection)
 # shaves the handshake off every call after the first — pure latency win,
 # no behavior change.
-_SESSION = requests.Session()
+class _TimeoutSession(requests.Session):
+    """requests has no default timeout — one stalled upstream socket would hang
+    a gunicorn worker forever. Every call through this session gets one."""
+
+    def request(self, *args, **kwargs):
+        kwargs.setdefault("timeout", (10, 60))
+        return super().request(*args, **kwargs)
+
+
+_SESSION = _TimeoutSession()
 
 GRAPH = "https://graph.facebook.com/v21.0"
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".m4v", ".webm", ".mkv"}
@@ -42,7 +51,14 @@ def _format_error(method, path, err):
     return f"{method} {path} failed: {detail}"
 
 
+_SAFE_PATH = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_/.\-]*$")
+
+
 def api(method, path, token, **params):
+    # 경로 일부가 사용자 입력(캠페인/광고세트/계정 ID)에서 오므로, "../", "?", "#"
+    # 등으로 다른 Graph 엔드포인트를 호출하는 경로 주입을 한곳에서 차단한다.
+    if not _SAFE_PATH.match(str(path)) or ".." in str(path):
+        raise MetaApiError(f"잘못된 요청 경로입니다: {str(path)[:60]!r}")
     params["access_token"] = token
     delays = (0,) + RATE_LIMIT_RETRY_DELAYS
     for attempt, delay in enumerate(delays):
@@ -50,7 +66,10 @@ def api(method, path, token, **params):
             time.sleep(delay)
         r = _SESSION.request(method, f"{GRAPH}/{path}", params=params if method == "GET" else None,
                              data=None if method == "GET" else params)
-        data = r.json()
+        try:
+            data = r.json()
+        except ValueError:
+            raise MetaApiError(f"{method} {path} failed: Meta가 JSON이 아닌 응답을 반환했습니다 (HTTP {r.status_code})")
         if "error" not in data:
             return data
         err = data["error"]
@@ -367,7 +386,16 @@ def ensure_adset_active(token, adset_id):
 
 def update_adset_budget(token, adset_id, daily_budget):
     """Sets an ad set's daily budget (major currency units -> Meta's cents)."""
-    api("POST", adset_id, token, daily_budget=int(daily_budget) * 100)
+    adset_id = str(adset_id).strip()
+    if not adset_id.isdigit():
+        raise MetaApiError("잘못된 광고세트 ID입니다.")
+    try:
+        cents = int(round(float(str(daily_budget).replace(",", "").replace("$", "")) * 100))
+    except (TypeError, ValueError):
+        raise MetaApiError(f"잘못된 예산 값입니다: {daily_budget!r}")
+    if cents <= 0:
+        raise MetaApiError("예산은 0보다 커야 합니다.")
+    api("POST", adset_id, token, daily_budget=cents)
 
 
 def delete_ad(token, ad_id):
@@ -598,8 +626,12 @@ def upload_creative(token, account_id, filename, file_obj):
         f"{GRAPH}/act_{account_id}/{endpoint}",
         files={field: (filename, file_obj)},
         data=upload_data,
+        timeout=(10, 600),
     )
-    data = r.json()
+    try:
+        data = r.json()
+    except ValueError:
+        raise MetaApiError(f"업로드 실패: Meta가 JSON이 아닌 응답을 반환했습니다 (HTTP {r.status_code})")
     if "error" in data:
         raise MetaApiError(_format_error("POST", f"act_{account_id}/{endpoint}", data["error"]))
 

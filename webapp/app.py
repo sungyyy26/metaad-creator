@@ -41,7 +41,27 @@ load_dotenv()  # reads .env in the repo root (or nearest parent) if present;
                 # values already set in the shell (export/set) still win.
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("FLASK_SECRET_KEY", os.urandom(24))
+
+
+def _stable_secret_key():
+    """A random per-process fallback breaks sessions on every restart and between
+    gunicorn workers (each worker would sign cookies with a different key, so
+    users get randomly logged out). Prefer FLASK_SECRET_KEY; otherwise derive a
+    stable key from another server-side secret so deployments that never set it
+    keep working."""
+    explicit = os.environ.get("FLASK_SECRET_KEY")
+    if explicit:
+        return explicit
+    seed = os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET") or os.environ.get("DATABASE_URL")
+    if seed:
+        import hashlib
+        return hashlib.sha256(("metaad-session-v1:" + seed).encode()).hexdigest()
+    return os.urandom(24)  # local dev only
+
+
+app.secret_key = _stable_secret_key()
+# 소재 영상 업로드까지 고려한 상한 — 이보다 큰 요청은 413으로 거절한다.
+app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("MAX_UPLOAD_MB", "1024")) * 1024 * 1024
 
 
 @app.errorhandler(405)
@@ -51,6 +71,31 @@ def _redirect_method_not_allowed(_err):
     # URL로 GET을 보내 "Method Not Allowed" 에러 화면이 뜬다. 안내 없는
     # 에러 페이지 대신 대시보드로 돌려보낸다.
     return redirect("/")
+
+
+@app.errorhandler(413)
+def _too_large(_err):
+    return {"ok": False, "error": "파일/요청이 너무 큽니다."}, 413
+
+
+@app.errorhandler(500)
+def _server_error(_err):
+    if request.accept_mimetypes.best == "application/json" or request.is_json:
+        return {"ok": False, "error": "서버 오류가 발생했습니다. 잠시 후 다시 시도해주세요."}, 500
+    return "서버 오류가 발생했습니다. 잠시 후 다시 시도해주세요.", 500
+
+
+@app.after_request
+def _security_headers(resp):
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "same-origin")
+    resp.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if request.is_secure or request.headers.get("X-Forwarded-Proto") == "https":
+        resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+    if request.endpoint != "static":
+        resp.headers.setdefault("Cache-Control", "no-store")
+    return resp
 
 
 # SameSite=Lax는 대부분의 cross-site POST 위조 요청에서 세션 쿠키가 전송되는 걸
@@ -175,6 +220,11 @@ LOGIN_ENABLED = bool(GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET)
 # Render처럼 실제 배포된 환경(HTTPS)에서만 Secure 쿠키를 켠다 — 로컬 개발 서버는
 # http://127.0.0.1이라 Secure 쿠키가 켜지면 브라우저가 쿠키를 보내지 않는다.
 app.config["SESSION_COOKIE_SECURE"] = bool(DATABASE_URL) or LOGIN_ENABLED
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=14)
+# Render 같은 실제 배포(RENDER=true, 또는 DATABASE_URL 존재)인데 Google 로그인 설정이
+# 빠졌다면 Meta/Shopify 토큰이 달린 모든 쓰기 기능이 인터넷에 그대로 열린다 —
+# 이 경우엔 전부 막는다(fail-closed). 로컬 개발은 영향 없음.
+FAIL_CLOSED = (bool(os.environ.get("RENDER")) or bool(DATABASE_URL)) and not LOGIN_ENABLED
 
 oauth = None
 if LOGIN_ENABLED:
@@ -325,6 +375,7 @@ def submit_feedback():
     message = (request.form.get("message") or "").strip()
     if not message:
         return {"ok": False, "error": "내용을 입력해주세요."}, 400
+    message = message[:2000]
     sender_label = current_user_label() if LOGIN_ENABLED and session.get("user_email") else "로컬 사용자"
     entry = new_entry(type="feedback", message=message, createdBy=sender_label)
     _upsert(FEEDBACK_PATH, entry)
@@ -661,12 +712,16 @@ def auth_callback():
     email = (userinfo.get("email") or "").strip()
     intent = session.pop("oauth_intent", "")
 
+    if not userinfo.get("email_verified", True):
+        email = ""  # 미인증 이메일로는 로그인/권한요청 모두 불가
     if is_email_allowed(email):
+        session.clear()
+        session.permanent = True
         session["user_email"] = email.lower()
         session["user_name"] = (userinfo.get("name") or "").strip()
         return redirect("/")
 
-    if intent == "request":
+    if intent == "request" and email:
         if not _access_request_on_cooldown(email):
             _record_access_request(email)
             send_access_request_email(email)
@@ -677,12 +732,29 @@ def auth_callback():
 
 @app.route("/logout")
 def logout():
-    session.pop("user_email", None)
+    session.clear()
     return redirect(url_for("login") if LOGIN_ENABLED else "/")
+
+
+def _same_origin_ok():
+    """SameSite=Lax 에 더해, 상태를 바꾸는 요청은 Origin/Referer 호스트가 우리
+    호스트와 같을 때만 통과시킨다(CSRF 방어). 헤더가 둘 다 없으면(구형 클라이언트·
+    curl) 막지 않는다 — 브라우저의 cross-site POST 는 항상 Origin 을 보낸다."""
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return True
+    from urllib.parse import urlparse
+    source = request.headers.get("Origin") or request.headers.get("Referer")
+    if not source:
+        return True
+    return urlparse(source).netloc == request.host
 
 
 @app.before_request
 def require_login():
+    if FAIL_CLOSED:
+        return ("서버에 Google 로그인(GOOGLE_OAUTH_CLIENT_ID/SECRET)이 설정되지 않아 접근이 차단되었습니다.", 503)
+    if not _same_origin_ok():
+        return ({"ok": False, "error": "허용되지 않은 요청 출처입니다."}, 403)
     if not LOGIN_ENABLED:
         return
     if request.endpoint in ("login", "login_google", "auth_callback", "static") or request.endpoint is None:
@@ -1283,7 +1355,9 @@ def index():
     greeting_name = greeting_name_for(user_email) if LOGIN_ENABLED and user_email else None
     # </script> 등으로 <script> 블록을 깨고 나가는 걸 막기 위한 최소한의 이스케이프 —
     # 닉네임은 관리자만 설정할 수 있지만, 그래도 그대로 JS 문자열에 꽂지 않는다.
-    greeting_name_json = json.dumps(greeting_name, ensure_ascii=False).replace("</", "<\\/")
+    greeting_name_json = (json.dumps(greeting_name, ensure_ascii=False)
+                          .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+                          .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
 
     # 업데이트 안내 팝업 — 요청한 관리자 본인(ADMIN_EMAIL)은 제외하고, 아직 이
     # LATEST_UPDATE["version"]을 못 본 로그인 사용자에게만 1회 보여준다.
@@ -1919,7 +1993,7 @@ def upload_creative():
         entry = new_entry(filename=file.filename, accountId=account_id)
         upsert_upload(entry)
 
-        if not account_id:
+        if not account_id or not _NUMERIC_ID.match(account_id):
             entry["status"] = "error"
             entry["error"] = "업로드할 광고 계정을 선택해주세요."
         elif not token:
@@ -1981,6 +2055,8 @@ def delete_all_uploads():
 
 
 _NUMERIC_ID = re.compile(r"^\d{1,30}$")
+# 오타(예: 0 하나 더)로 일일 예산이 폭주하는 걸 막는 서버측 안전장치 (USD).
+MAX_DAILY_BUDGET = int(os.environ.get("MAX_DAILY_BUDGET", "100000"))
 
 
 @app.route("/budget_creatives", methods=["POST"])
@@ -2335,11 +2411,15 @@ def apply_budget_changes():
 
     payload = request.get_json(silent=True) or {}
     items = payload.get("items", [])
-    if not items:
+    if not isinstance(items, list) or not items:
         return {"ok": False, "error": "반영할 항목이 없습니다."}, 400
+    if len(items) > 200:
+        return {"ok": False, "error": "한 번에 최대 200개까지 적용할 수 있습니다."}, 400
 
     results, entry_items = [], []
     for item in items:
+        if not isinstance(item, dict):
+            continue
         adset_id = item.get("adset_id")
         new_budget = item.get("new_budget")
         sub = {
@@ -2354,7 +2434,22 @@ def apply_budget_changes():
             entry_items.append(sub)
             results.append({"adset_id": adset_id, "ok": False, "error": sub["error"]})
             continue
-        if float(new_budget) <= 0:
+        if not _NUMERIC_ID.match(str(adset_id)):
+            sub["ok"], sub["error"] = False, "잘못된 adset_id입니다."
+            entry_items.append(sub)
+            results.append({"adset_id": adset_id, "ok": False, "error": sub["error"]})
+            continue
+        try:
+            new_budget_num = float(str(new_budget).replace(",", "").replace("$", ""))
+            if new_budget_num != new_budget_num or new_budget_num > MAX_DAILY_BUDGET:  # NaN / 상한 초과
+                raise ValueError
+        except (TypeError, ValueError):
+            sub["ok"], sub["error"] = False, f"new_budget 값이 올바르지 않습니다 (0~{MAX_DAILY_BUDGET:,} 사이 숫자)."
+            entry_items.append(sub)
+            results.append({"adset_id": adset_id, "ok": False, "error": sub["error"]})
+            continue
+        new_budget = new_budget_num
+        if new_budget <= 0:
             sub["ok"], sub["error"] = True, None
             sub["skipped"] = True
             entry_items.append(sub)
@@ -2656,4 +2751,4 @@ def shopify_page_apply():
 
 
 if __name__ == "__main__":
-    app.run(debug=True, port=5000)
+    app.run(debug=os.environ.get("FLASK_DEBUG") == "1", host="127.0.0.1", port=5000)
