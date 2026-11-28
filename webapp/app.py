@@ -90,6 +90,12 @@ def _security_headers(resp):
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
     resp.headers.setdefault("X-Frame-Options", "DENY")
     resp.headers.setdefault("Referrer-Policy", "same-origin")
+    resp.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; "
+        "font-src 'self' https://cdn.jsdelivr.net https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; media-src 'self' blob: https:; "
+        "connect-src 'self'; frame-src https://www.facebook.com https://*.facebook.com; "
+        "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'")
     resp.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     if request.is_secure or request.headers.get("X-Forwarded-Proto") == "https":
         resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
@@ -113,7 +119,11 @@ DB_PATH = "requests" if DATABASE_URL else os.path.join(os.path.dirname(__file__)
 UPLOADS_DB_PATH = "uploads" if DATABASE_URL else os.path.join(os.path.dirname(__file__), "uploads.json")
 SCORES_DB_PATH = "game_scores" if DATABASE_URL else os.path.join(os.path.dirname(__file__), "game_scores.json")
 SAJU_DB_PATH = "saju_profiles" if DATABASE_URL else os.path.join(os.path.dirname(__file__), "saju_profiles.json")
+AUDIT_DB_PATH = "audit_log" if DATABASE_URL else os.path.join(os.path.dirname(__file__), "audit_log.json")
 GAME_NAMES = {"mole", "snake", "dino", "breakout"}
+# 게임별 현실적인 최대 점수(30초 두더지, 15x15 뱀 등)와 점수 제출 최소 간격(초).
+GAME_MAX_SCORE = {"mole": 150, "snake": 222, "dino": 10000, "breakout": 5000}
+GAME_MIN_INTERVAL = 8
 # 새 기능을 배포할 때마다 맨 앞에 새 항목을 추가한다(오래된 건 지워도 됨) — 목록의
 # 첫 항목 version이 전체 팝업의 기준이 된다. 관리자(ADMIN_EMAIL)를 제외한 나머지
 # 로그인 사용자에게, 이 version을 아직 못 본 경우에만 처음 방문했을 때 1회성
@@ -199,7 +209,7 @@ UPDATE_POPUP_TITLE = (
 ALLOWED_USERS_PATH = "allowed_users" if DATABASE_URL else os.path.join(os.path.dirname(__file__), "allowed_users.json")
 ACCESS_REQUESTS_PATH = "access_requests" if DATABASE_URL else os.path.join(os.path.dirname(__file__), "access_requests.json")
 FEEDBACK_PATH = "feedback" if DATABASE_URL else os.path.join(os.path.dirname(__file__), "feedback.json")
-_VALID_TABLES = {"requests", "uploads", "allowed_users", "access_requests", "feedback", "game_scores", "saju_profiles"}
+_VALID_TABLES = {"requests", "uploads", "allowed_users", "access_requests", "feedback", "game_scores", "saju_profiles", "audit_log"}
 LOCK = threading.Lock()
 BUDGET_CACHE_LOCK = threading.Lock()
 BUDGET_META_CACHE = {}
@@ -392,8 +402,13 @@ def submit_game_score():
         score = 0
     # 상한은 콘솔로 말도 안 되는 점수를 넣어 1위를 고정하는 걸 막기 위한 것 — 1회
     # 최대 1분 30초 기준으로 어떤 게임도 이 근처에 가지 못한다.
-    if game not in GAME_NAMES or score <= 0 or score > 10000:
+    if game not in GAME_NAMES or score <= 0 or score > GAME_MAX_SCORE.get(game, 10000):
         return {"ok": False}, 400
+    # 같은 세션이 몇 초 안에 연속으로 점수를 넣는 건 정상 플레이로 볼 수 없다.
+    now = time.time()
+    if now - session.get("last_score_at", 0) < GAME_MIN_INTERVAL:
+        return {"ok": False, "error": "too fast"}, 429
+    session["last_score_at"] = now
     name = greeting_name_for(session.get("user_email")) if LOGIN_ENABLED and session.get("user_email") else "로컬 유저"
     existing = [r for r in _load_json_list(SCORES_DB_PATH) if r.get("game") == game]
     rank = sum(1 for r in existing if r.get("score", 0) > score) + 1
@@ -766,6 +781,79 @@ def require_login():
     if not is_email_allowed(email):
         session.clear()
         return redirect(url_for("login"))
+    if request.method == "POST" and request.endpoint not in READ_ONLY_ENDPOINTS \
+            and not str(request.endpoint or "").startswith("admin_") and role_for(email) == "viewer":
+        return ({"ok": False, "error": "읽기 전용 계정은 이 작업을 할 수 없습니다. 관리자에게 권한을 요청하세요."}, 403)
+
+
+# 읽기 전용(조회·미리보기·개인 기능) POST — 'viewer' 역할도 쓸 수 있다. 이 목록에
+# 없는 POST(광고 생성·예산 적용·삭제·업로드·Shopify 적용 등)는 viewer에게 막힌다.
+READ_ONLY_ENDPOINTS = {
+    "logout", "submit_feedback", "submit_game_score", "mark_update_seen", "generate_copy_endpoint",
+    "check_amazon_links", "preview_bulk", "budget_lookup", "budget_export", "budget_creatives",
+    "shopify_search", "shopify_preview", "shopify_page_search", "shopify_page_preview",
+    "saju_me", "saju_delete", "saju_match_send", "saju_ask", "copy_database_download",
+}
+ROLES = ("viewer", "operator")
+
+
+def role_for(email):
+    email = (email or "").strip().lower()
+    if email and email == ADMIN_EMAIL:
+        return "admin"
+    for u in load_allowed_users():
+        if (u.get("email") or "").lower() == email:
+            return u.get("role") if u.get("role") in ROLES else "operator"
+    return "operator" if not LOGIN_ENABLED else "viewer"
+
+
+def audit(action, detail=""):
+    """누가 언제 무엇을 했는지 남긴다 — 실패해도 요청 자체는 막지 않는다."""
+    try:
+        actor = (session.get("user_email") or "local") if LOGIN_ENABLED else "local"
+        _upsert(AUDIT_DB_PATH, {
+            "id": str(uuid.uuid4()), "at": datetime.now(_KST).isoformat(timespec="seconds"),
+            "actor": actor, "action": action, "detail": str(detail)[:500],
+            "ip": (request.headers.get("X-Forwarded-For", request.remote_addr) or "").split(",")[0].strip(),
+        })
+        items = _load_json_list(AUDIT_DB_PATH)
+        if len(items) > 3000:
+            _save_json_list(AUDIT_DB_PATH, items[-2000:])
+    except Exception as e:  # noqa: BLE001
+        print(f"[audit] failed: {e}")
+
+
+@app.after_request
+def _audit_writes(resp):
+    ep = request.endpoint
+    if request.method == "POST" and ep and ep not in READ_ONLY_ENDPOINTS and ep != "static" and resp.status_code < 400 \
+            and not (resp.status_code == 302 and ep in ("login", "auth_callback")):
+        audit(ep, request.path)
+    return resp
+
+
+@app.route("/admin/audit")
+def admin_audit():
+    denied = require_admin()
+    if denied:
+        return denied
+    rows = list(reversed(_load_json_list(AUDIT_DB_PATH)))[:300]
+    return render_template("audit_log.html", rows=rows)
+
+
+@app.route("/admin/users/<path:email>/role", methods=["POST"])
+def admin_users_set_role(email):
+    denied = require_admin()
+    if denied:
+        return denied
+    email = email.strip().lower()
+    role = request.form.get("role")
+    if role in ROLES:
+        for u in load_allowed_users():
+            if (u.get("email") or "").lower() == email:
+                u["role"] = role
+                upsert_allowed_user(u)
+    return redirect(url_for("admin_users"))
 
 
 def require_admin():
@@ -1336,6 +1424,14 @@ def run_shopify_bridge(entry, *, new_ad_name, website_url, source_identifier, am
     except Exception as e:  # noqa: BLE001
         entry["status"] = "incomplete"
         entry["shopifyError"] = f"예상치 못한 오류: {e}"
+
+
+@app.context_processor
+def _asset_version():
+    try:
+        return {"asset_v": int(os.path.getmtime(os.path.join(app.static_folder, "app.css")))}
+    except OSError:
+        return {"asset_v": 0}
 
 
 @app.route("/")
@@ -2057,6 +2153,7 @@ def delete_all_uploads():
 _NUMERIC_ID = re.compile(r"^\d{1,30}$")
 # 오타(예: 0 하나 더)로 일일 예산이 폭주하는 걸 막는 서버측 안전장치 (USD).
 MAX_DAILY_BUDGET = int(os.environ.get("MAX_DAILY_BUDGET", "100000"))
+LARGE_CHANGE_RATIO = float(os.environ.get("LARGE_CHANGE_RATIO", "0.5"))
 
 
 @app.route("/budget_creatives", methods=["POST"])
@@ -2416,6 +2513,23 @@ def apply_budget_changes():
     if len(items) > 200:
         return {"ok": False, "error": "한 번에 최대 200개까지 적용할 수 있습니다."}, 400
 
+    # 한 번에 크게 바뀌는 항목이 있으면(기본 ±50% 초과) 사용자가 한 번 더 확인해야 적용한다.
+    if not payload.get("confirm_large"):
+        large = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                cur = float(item.get("live_current_budget"))
+                new = float(item.get("new_budget"))
+            except (TypeError, ValueError):
+                continue
+            if cur > 0 and new > 0 and abs(new - cur) / cur > LARGE_CHANGE_RATIO:
+                large.append({"adset_name": item.get("adset_name", ""), "current": cur, "new": new})
+        if large:
+            return {"ok": False, "needs_confirm": True, "large": large,
+                    "error": f"예산이 {int(LARGE_CHANGE_RATIO*100)}% 넘게 바뀌는 항목이 {len(large)}개 있습니다."}, 409
+
     results, entry_items = [], []
     for item in items:
         if not isinstance(item, dict):
@@ -2423,6 +2537,7 @@ def apply_budget_changes():
         adset_id = item.get("adset_id")
         new_budget = item.get("new_budget")
         sub = {
+            "adset_id": str(adset_id) if adset_id is not None else "",
             "campaign_name": item.get("campaign_name", ""),
             "adSetName": item.get("adset_name", ""),
             "creativeNames": item.get("creative_names") or [],
@@ -2485,6 +2600,42 @@ def apply_budget_changes():
     upsert(entry)
 
     return {"ok": True, "results": results}
+
+
+@app.route("/rollback_budget/<req_id>", methods=["POST"])
+def rollback_budget(req_id):
+    """예산 조정 기록 1건을 적용 직전(조회 당시) 예산으로 되돌린다. 이미 되돌린
+    항목은 다시 건드리지 않는다."""
+    token = os.environ.get("META_ACCESS_TOKEN")
+    if not token:
+        return {"ok": False, "error": "META_ACCESS_TOKEN 환경변수가 설정되어 있지 않습니다."}, 400
+    entry = next((it for it in load_requests() if it["id"] == req_id), None)
+    if not entry or entry.get("type") != "budget":
+        return {"ok": False, "error": "되돌릴 수 있는 예산 조정 기록이 아닙니다."}, 404
+    results, errors = 0, []
+    for sub in entry.get("changes", []):
+        if not sub.get("ok") or sub.get("skipped") or sub.get("rolledBack"):
+            continue
+        adset_id = str(sub.get("adset_id") or "")
+        try:
+            old = float(sub.get("liveCurrentBudget"))
+        except (TypeError, ValueError):
+            errors.append(f"{sub.get('adSetName')}: 이전 예산 정보가 없어 되돌릴 수 없습니다.")
+            continue
+        if not _NUMERIC_ID.match(adset_id) or old <= 0:
+            errors.append(f"{sub.get('adSetName')}: 되돌릴 수 없는 항목입니다.")
+            continue
+        try:
+            meta_lib.update_adset_budget(token, adset_id, old)
+            sub["rolledBack"] = True
+            results += 1
+        except meta_lib.MetaApiError as e:
+            errors.append(f"{sub.get('adSetName')}: {e}")
+    upsert(entry)
+    audit("rollback_budget", f"{req_id}: {results}건")
+    if errors and not results:
+        return {"ok": False, "error": " / ".join(errors)}, 400
+    return {"ok": True, "rolled_back": results, "errors": errors}
 
 
 def _shopify_env():

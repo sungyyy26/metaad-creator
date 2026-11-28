@@ -1,0 +1,38 @@
+# Render Blueprint — 이 파일로 환경변수 구성을 코드로 관리한다.
+# sync: false 항목은 값이 저장소에 없고, Render 대시보드에서 직접 입력해야 한다.
+services:
+  - type: web
+    name: metaad-creator
+    runtime: python
+    plan: starter
+    rootDir: .
+    buildCommand: pip install -r webapp/requirements.txt
+    startCommand: cd webapp && gunicorn app:app --workers 2 --threads 4 --timeout 180 --bind 0.0.0.0:$PORT
+    healthCheckPath: /login
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.3"
+      - key: FORWARDED_ALLOW_IPS
+        value: "*"
+      - key: FLASK_SECRET_KEY        # 자동 생성 — 한 번 만들어지면 재배포해도 유지된다
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: GOOGLE_OAUTH_CLIENT_ID
+        sync: false
+      - key: GOOGLE_OAUTH_CLIENT_SECRET
+        sync: false
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: META_ACCESS_TOKEN
+        sync: false
+      - key: SHOPIFY_SHOP
+        sync: false
+      - key: SHOPIFY_ACCESS_TOKEN
+        sync: false
+      - key: MAX_UPLOAD_MB
+        value: "1024"
+      - key: MAX_DAILY_BUDGET
+        value: "100000"
+      - key: LARGE_CHANGE_RATIO
+        value: "0.5"

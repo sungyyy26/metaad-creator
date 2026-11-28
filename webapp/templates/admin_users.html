@@ -84,7 +84,7 @@
 <body>
   <div class="wrap">
     <h1>계정 관리</h1>
-    <p class="sub">여기서 추가한 이메일만 Google 로그인으로 들어올 수 있습니다. <a href="/">← 대시보드로</a></p>
+    <p class="sub">여기서 추가한 이메일만 Google 로그인으로 들어올 수 있습니다. <a href="/">← 대시보드로</a> · <a href="/admin/audit">작업 로그</a></p>
 
     <div class="card">
       <h2>관리자 (항상 허용)</h2>
@@ -122,6 +122,12 @@
             <form method="post" action="/admin/users/{{ u.email }}/nickname" class="nickname-form">
               <input type="text" name="nickname" value="{{ u.nickname or '' }}" placeholder="예: 예성">
               <button type="submit" class="save-btn">저장</button>
+            </form>
+            <form method="post" action="/admin/users/{{ u.email }}/role" class="nickname-form">
+              <select name="role" aria-label="권한" onchange="this.form.submit()">
+                <option value="operator" {{ 'selected' if (u.role or 'operator') == 'operator' }}>실행 가능</option>
+                <option value="viewer" {{ 'selected' if u.role == 'viewer' }}>읽기 전용</option>
+              </select>
             </form>
             <form method="post" action="/admin/users/{{ u.email }}/delete" onsubmit="return confirm('{{ u.email }} 계정을 삭제할까요?');">
               <button type="submit" class="del-btn">삭제</button>

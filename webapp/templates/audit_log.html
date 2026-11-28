@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>작업 로그 · Meta Ad Desk</title>
+<style>
+body{font-family:"NanumSquareRound","Malgun Gothic",sans-serif;background:#ddf4ff;color:#3c3c3c;margin:0;padding:24px 16px;}
+.wrap{max-width:960px;margin:0 auto;} h1{margin:0 0 4px;} a{color:#0d78b0;}
+.card{background:#fff;border-radius:16px;padding:16px;margin-top:16px;overflow-x:auto;}
+table{border-collapse:collapse;width:100%;font-size:13px;} th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #0001;white-space:nowrap;}
+th{color:#555;} td.d{white-space:normal;word-break:break-all;}
+</style></head><body><div class="wrap">
+<h1>작업 로그</h1><p><a href="/">← 대시보드로</a> · <a href="/admin/users">계정 관리</a> · 최근 300건 (쓰기 작업만 기록)</p>
+<div class="card">{% if rows %}<table><thead><tr><th>시각</th><th>사용자</th><th>작업</th><th>상세</th><th>IP</th></tr></thead><tbody>
+{% for r in rows %}<tr><td>{{ r.at }}</td><td>{{ r.actor }}</td><td>{{ r.action }}</td><td class="d">{{ r.detail }}</td><td>{{ r.ip }}</td></tr>{% endfor %}
+</tbody></table>{% else %}<p>기록이 없습니다.</p>{% endif %}</div></div></body></html>
